@@ -22,6 +22,7 @@ import frameworkList from '@vercel/frameworks';
 import { detectFrameworks } from '../detect-framework';
 import type { DetectorFilesystem } from '../detectors/filesystem';
 import { normalizeRoutePrefix } from '@vercel/routing-utils';
+import { isNodeBackendFramework } from '@vercel/build-utils';
 
 const frameworksBySlug = new Map(frameworkList.map(f => [f.slug, f]));
 
@@ -77,6 +78,7 @@ interface ResolveConfiguredServiceOptions {
   group?: string;
   resolvedEntrypoint?: ResolvedEntrypointPath;
   routePrefixSource?: RoutePrefixSource;
+  detectedFramework?: string;
 }
 function toWorkspaceRelativeEntrypoint(
   entrypoint: string,
@@ -294,7 +296,10 @@ export function validateServiceEntrypoint(
     !config.runtime &&
     !config.framework
   ) {
-    const runtime = inferServiceRuntime({ entrypoint: config.entrypoint });
+    const runtime = inferServiceRuntime({
+      ...config,
+      entrypoint: resolvedEntrypoint.normalized,
+    });
     if (!runtime) {
       const supported = Object.keys(ENTRYPOINT_EXTENSIONS).join(', ');
       return {
@@ -321,6 +326,7 @@ export async function resolveConfiguredService(
     group,
     resolvedEntrypoint,
     routePrefixSource = 'configured',
+    detectedFramework,
   } = options;
   const type = config.type || 'web';
   const rawEntrypoint = config.entrypoint;
@@ -341,8 +347,10 @@ export async function resolveConfiguredService(
   const normalizedEntrypoint = resolvedEntrypointPath?.normalized;
   const entrypointIsDirectory = Boolean(resolvedEntrypointPath?.isDirectory);
 
+  const framework = config.framework ?? detectedFramework;
   const inferredRuntime = inferServiceRuntime({
     ...config,
+    framework,
     entrypoint: entrypointIsDirectory ? undefined : normalizedEntrypoint,
   });
   let workspace = '.';
@@ -379,16 +387,31 @@ export async function resolveConfiguredService(
   let builderUse: string;
   let builderSrc: string;
 
-  if (config.framework) {
-    const framework = frameworksBySlug.get(config.framework);
-    builderUse = framework?.useRuntime?.use || '@vercel/static-build';
+  const detectedFrameworkDefinition = framework
+    ? frameworksBySlug.get(framework)
+    : undefined;
+
+  if (framework) {
+    if (isNodeBackendFramework(framework)) {
+      builderUse = '@vercel/backends';
+    } else {
+      const detected = detectedFrameworkDefinition;
+      builderUse = detected?.useRuntime?.use || '@vercel/static-build';
+    }
     // Prefer user-provided entrypoint over framework default
     builderSrc =
-      resolvedEntrypointFile || framework?.useRuntime?.src || 'package.json';
+      resolvedEntrypointFile ||
+      detectedFrameworkDefinition?.useRuntime?.src ||
+      'package.json';
   } else if (config.builder) {
     builderUse = config.builder;
     builderSrc = resolvedEntrypointFile!;
   } else {
+    if (!inferredRuntime) {
+      throw new Error(
+        `Could not infer runtime for service "${name}" and no builder or framework were provided.`
+      );
+    }
     builderUse = getBuilderForRuntime(inferredRuntime!);
     builderSrc = resolvedEntrypointFile!;
   }
@@ -412,6 +435,7 @@ export async function resolveConfiguredService(
   // Ensure `zeroConfig` is set on the Builder spec so downstream steps (like
   // CLI `writeBuildResultV3()`) can compute correct extensionless function paths.
   const builderConfig: Record<string, unknown> = { zeroConfig: true };
+  builderConfig.serviceName = name;
   if (config.memory) builderConfig.memory = config.memory;
   if (config.maxDuration) builderConfig.maxDuration = config.maxDuration;
   if (config.includeFiles) builderConfig.includeFiles = config.includeFiles;
@@ -433,8 +457,8 @@ export async function resolveConfiguredService(
   if (workspace && workspace !== '.') {
     builderConfig.workspace = workspace;
   }
-  if (config.framework) {
-    builderConfig.framework = config.framework;
+  if (framework) {
+    builderConfig.framework = framework;
   }
 
   return {
@@ -448,7 +472,7 @@ export async function resolveConfiguredService(
       type === 'web' && typeof routePrefix === 'string'
         ? routePrefixSource
         : undefined,
-    framework: config.framework,
+    framework,
     builder: {
       src: builderSrc,
       use: builderUse,
@@ -514,41 +538,52 @@ export async function resolveAllConfiguredServices(
       }
     }
 
-    let resolvedConfig = serviceConfig;
-
+    let detectedFramework: string | undefined;
     const shouldDetectFramework =
-      !serviceConfig.framework && Boolean(resolvedEntrypoint?.isDirectory);
+      !serviceConfig.framework && Boolean(resolvedEntrypoint);
+    let frameworkWorkspace: string | undefined;
 
-    if (shouldDetectFramework) {
-      const workspace = resolvedEntrypoint!.normalized;
+    if (resolvedEntrypoint?.isDirectory) {
+      frameworkWorkspace = resolvedEntrypoint.normalized;
+    } else if (resolvedEntrypoint?.normalized) {
+      const inferredRuntime = inferServiceRuntime({
+        ...serviceConfig,
+        entrypoint: resolvedEntrypoint.normalized,
+      });
+      frameworkWorkspace = await inferWorkspaceFromNearestManifest({
+        fs,
+        entrypoint: resolvedEntrypoint.normalized,
+        runtime: inferredRuntime,
+      });
+    }
+
+    if (shouldDetectFramework && frameworkWorkspace) {
       const { framework, error } = await detectFrameworkFromWorkspace({
         fs,
-        workspace,
+        workspace: frameworkWorkspace,
         serviceName: name,
       });
       if (error) {
         errors.push(error);
         continue;
       }
-      if (!framework) {
+      if (!framework && resolvedEntrypoint?.isDirectory) {
         errors.push({
           code: 'MISSING_SERVICE_FRAMEWORK',
-          message: `Service "${name}" uses directory entrypoint "${serviceConfig.entrypoint}" but no framework could be detected in "${workspace}". Specify "framework" explicitly or use a file entrypoint.`,
+          message: `Service "${name}" uses directory entrypoint "${serviceConfig.entrypoint}" but no framework could be detected in "${frameworkWorkspace}". Specify "framework" explicitly or use a file entrypoint.`,
           serviceName: name,
         });
         continue;
       }
-      resolvedConfig = {
-        ...serviceConfig,
-        framework,
-      };
+      detectedFramework = framework;
     }
 
     const service = await resolveConfiguredService({
       name,
-      config: resolvedConfig,
+      config: serviceConfig,
       fs,
       resolvedEntrypoint,
+      detectedFramework,
       routePrefixSource,
     });
 

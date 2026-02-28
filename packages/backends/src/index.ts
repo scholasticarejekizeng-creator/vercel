@@ -159,15 +159,36 @@ export const build: BuildV2 = async args => {
 
     const lambda = new NodejsLambda(lambdaArgs);
 
+    const serviceName =
+      typeof args.config?.serviceName === 'string' &&
+      args.config.serviceName !== ''
+        ? args.config.serviceName
+        : undefined;
+    const internalServiceFunctionPath =
+      typeof serviceName === 'string' && serviceName !== ''
+        ? `/_svc/${serviceName}/index`
+        : undefined;
+    const remapRouteDestination = <T extends { dest?: string }>(
+      route: T
+    ): T => {
+      if (!internalServiceFunctionPath || !route.dest) {
+        return route;
+      }
+      return {
+        ...route,
+        dest: internalServiceFunctionPath,
+      };
+    };
+
     // Build routes: filesystem handler, then introspected routes, then catch-all
     const routes = [
       {
         handle: 'filesystem',
       },
-      ...introspectionResult.routes,
+      ...introspectionResult.routes.map(remapRouteDestination),
       {
         src: '/(.*)',
-        dest: '/',
+        dest: internalServiceFunctionPath ?? '/',
       },
     ];
 
@@ -178,7 +199,12 @@ export const build: BuildV2 = async args => {
         if (route.dest === '/') {
           continue;
         }
-        output[route.dest] = lambda;
+        // Service internal function aliases must be emitted without a leading
+        // slash so route destination resolution can find the target function.
+        const outputPath = route.dest.startsWith('/_svc/')
+          ? route.dest.slice(1)
+          : route.dest;
+        output[outputPath] = lambda;
       }
     }
 
