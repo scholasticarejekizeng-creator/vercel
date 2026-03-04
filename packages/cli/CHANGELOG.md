@@ -1,5 +1,11 @@
 # vercel
 
+## 50.26.2
+
+### Patch Changes
+
+- print vercel CLI version on VERCEL=1 ([#15359](https://github.com/vercel/vercel/pull/15359))
+
 ## 50.26.1
 
 ### Patch Changes
