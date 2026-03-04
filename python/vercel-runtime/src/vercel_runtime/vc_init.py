@@ -93,6 +93,7 @@ _here = os.path.dirname(__file__)
 _entrypoint_rel = _must_getenv("__VC_HANDLER_ENTRYPOINT")
 _entrypoint_abs = _must_getenv("__VC_HANDLER_ENTRYPOINT_ABS")
 _entrypoint_modname = _must_getenv("__VC_HANDLER_MODULE_NAME")
+_entry_variable = os.environ.get("__VC_HANDLER_VARIABLE_NAME") or ""
 
 
 def _normalize_service_route_prefix(raw_prefix: str | None) -> str:
@@ -583,6 +584,18 @@ try:
     sys.modules[_entrypoint_modname] = __vc_module
     __vc_spec.loader.exec_module(__vc_module)
     __vc_variables = dir(__vc_module)
+    __vc_app_variable = (
+        _entry_variable
+        if _entry_variable in __vc_variables
+        else next(
+            (
+                v
+                for v in __vc_variables
+                if v.lower() == "handler" or v in ("app", "application")
+            ),
+            None,
+        )
+    )
 except Exception:
     _fatal_exc(f'could not import "{_entrypoint_rel}"')
 
@@ -907,12 +920,8 @@ if "VERCEL_IPC_PATH" in os.environ:
                     }
                 )
 
-    if "handler" in __vc_variables or "Handler" in __vc_variables:
-        base = (
-            __vc_module.handler
-            if "handler" in __vc_variables
-            else __vc_module.Handler
-        )
+    if __vc_app_variable and __vc_app_variable.lower() == "handler":
+        base = getattr(__vc_module, __vc_app_variable)
         if not issubclass(base, BaseHTTPRequestHandler):
             _fatal(
                 "Handler must inherit from BaseHTTPRequestHandler\n"
@@ -932,12 +941,8 @@ if "VERCEL_IPC_PATH" in os.environ:
                 method()
                 self.wfile.flush()
 
-    elif "app" in __vc_variables or "application" in __vc_variables:
-        app: Any = getattr(  # pyright: ignore[reportRedeclaration]
-            __vc_module,
-            "app",
-            getattr(__vc_module, "application", None),
-        )
+    elif __vc_app_variable is not None:
+        app: Any = getattr(__vc_module, __vc_app_variable)  # pyright: ignore[reportRedeclaration]
         if not inspect.iscoroutinefunction(
             app
         ) and not inspect.iscoroutinefunction(app.__call__):
@@ -1087,12 +1092,8 @@ if "VERCEL_IPC_PATH" in os.environ:
         "See the docs: https://vercel.com/docs/functions/serverless-functions/runtimes/python"
     )
 
-if "handler" in __vc_variables or "Handler" in __vc_variables:
-    base = (
-        __vc_module.handler
-        if "handler" in __vc_variables
-        else __vc_module.Handler
-    )
+if __vc_app_variable and __vc_app_variable.lower() == "handler":
+    base = getattr(__vc_module, __vc_app_variable)
     if not issubclass(base, BaseHTTPRequestHandler):
         _fatal(
             "Handler must inherit from BaseHTTPRequestHandler\n"
@@ -1145,12 +1146,8 @@ if "handler" in __vc_variables or "Handler" in __vc_variables:
 
         return return_dict
 
-elif "app" in __vc_variables or "application" in __vc_variables:
-    app: Any = getattr(  # type: ignore[no-redef]
-        __vc_module,
-        "app",
-        getattr(__vc_module, "application", None),
-    )
+elif __vc_app_variable is not None:
+    app: Any = getattr(__vc_module, __vc_app_variable)  # type: ignore[no-redef]
     if not inspect.iscoroutinefunction(app) and not inspect.iscoroutinefunction(
         app.__call__
     ):
