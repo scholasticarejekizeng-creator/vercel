@@ -51,6 +51,7 @@ import {
   createVenvEnv,
 } from './utils';
 import { runQuirks } from './quirks';
+import { getDjangoSettings } from './django';
 
 const readFile = promisify(fs.readFile);
 const writeFile = promisify(fs.writeFile);
@@ -58,9 +59,68 @@ const writeFile = promisify(fs.writeFile);
 import {
   PYTHON_CANDIDATE_ENTRYPOINTS,
   detectPythonEntrypoint,
+  type DetectedPythonEntrypoint,
 } from './entrypoint';
 
 export const version = 3;
+
+interface FrameworkHookContext {
+  pythonEnv: NodeJS.ProcessEnv;
+  projectDir: string;
+  entrypoint: string;
+  detected: DetectedPythonEntrypoint | undefined;
+}
+
+interface FrameworkHookResult {
+  entrypoint?: string;
+}
+
+type FrameworkHook = (
+  ctx: FrameworkHookContext
+) => Promise<FrameworkHookResult | void>;
+
+export async function runFrameworkHook(
+  framework: string | undefined,
+  ctx: FrameworkHookContext
+): Promise<FrameworkHookResult | void> {
+  const hook = framework
+    ? frameworkHooks[framework as PythonFramework]
+    : undefined;
+  return hook?.(ctx);
+}
+
+const frameworkHooks: Partial<Record<PythonFramework, FrameworkHook>> = {
+  django: async ({ pythonEnv, projectDir, detected }) => {
+    const settingsModule = detected?.settings;
+    if (!settingsModule) {
+      debug('Django hook: no settings module detected, skipping');
+      return;
+    }
+    const settings = await getDjangoSettings(
+      settingsModule,
+      projectDir,
+      pythonEnv
+    );
+    debug(`Django settings: ${JSON.stringify(settings)}`);
+    if (!settings) return;
+
+    const baseDir = detected?.baseDir ?? '';
+    const asgiApp = settings['ASGI_APPLICATION'];
+    if (typeof asgiApp === 'string') {
+      const rel = `${asgiApp.split('.').slice(0, -1).join('/')}.py`;
+      const entrypoint = baseDir ? `${baseDir}/${rel}` : rel;
+      debug(`Django hook: ASGI entrypoint: ${entrypoint}`);
+      return { entrypoint };
+    }
+    const wsgiApp = settings['WSGI_APPLICATION'];
+    if (typeof wsgiApp === 'string') {
+      const rel = `${wsgiApp.split('.').slice(0, -1).join('/')}.py`;
+      const entrypoint = baseDir ? `${baseDir}/${rel}` : rel;
+      debug(`Django hook: WSGI entrypoint: ${entrypoint}`);
+      return { entrypoint };
+    }
+  },
+};
 
 export async function downloadFilesInWorkPath({
   entrypoint,
@@ -130,23 +190,27 @@ export const build: BuildV3 = async ({
   let fsFiles = await glob('**', workPath);
 
   // Zero config entrypoint discovery
+  let detected: DetectedPythonEntrypoint | undefined;
+  let entrypointNotFound: NowBuildError | undefined;
   if (
     isPythonFramework(framework) &&
+    // XXX: we might want to detect anyway for django!
     (!fsFiles[entrypoint] || !entrypoint.endsWith('.py'))
   ) {
-    const detected = await detectPythonEntrypoint(
-      config.framework as PythonFramework,
-      workPath,
-      entrypoint
-    );
-    if (detected) {
+    detected =
+      (await detectPythonEntrypoint(
+        config.framework as PythonFramework,
+        workPath,
+        entrypoint
+      )) ?? undefined;
+    if (detected?.entrypoint) {
       debug(
-        `Resolved Python entrypoint to "${detected}" (configured "${entrypoint}" not found).`
+        `Resolved Python entrypoint to "${detected.entrypoint}" (configured "${entrypoint}" not found).`
       );
-      entrypoint = detected;
+      entrypoint = detected.entrypoint;
     } else {
       const searchedList = PYTHON_CANDIDATE_ENTRYPOINTS.join(', ');
-      throw new NowBuildError({
+      entrypointNotFound = new NowBuildError({
         code: `${framework.toUpperCase()}_ENTRYPOINT_NOT_FOUND`,
         message: `No ${framework} entrypoint found. Add an 'app' script in pyproject.toml or define an entrypoint in one of: ${searchedList}.`,
         link: `https://vercel.com/docs/frameworks/backend/${framework}#exporting-the-${framework}-application`,
@@ -155,7 +219,11 @@ export const build: BuildV3 = async ({
     }
   }
 
-  const entryDirectory = dirname(entrypoint);
+  if (entrypointNotFound && detected?.baseDir === undefined) {
+    throw entrypointNotFound;
+  }
+
+  const entryDirectory = detected?.baseDir ?? dirname(entrypoint);
 
   const pyprojectDir = findDir({
     file: 'pyproject.toml',
@@ -474,6 +542,22 @@ export const build: BuildV3 = async ({
           );
         }
       });
+  }
+
+  // Run per-framework post-build hooks (e.g. collectstatic for Django).
+  const hookResult = await runFrameworkHook(framework, {
+    pythonEnv,
+    projectDir: join(workPath, entryDirectory),
+    entrypoint,
+    detected,
+  });
+  if (entrypointNotFound && hookResult?.entrypoint) {
+    entrypoint = hookResult.entrypoint;
+    entrypointNotFound = undefined;
+  }
+
+  if (entrypointNotFound) {
+    throw entrypointNotFound;
   }
 
   // Ensure correct version of vercel-runtime is installed.
